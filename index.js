@@ -410,3 +410,56 @@ app.post('/webhook', express.raw({ type: 'application/json' }), handle(webhookHa
 app.post('/payments/webhook', express.raw({ type: 'application/json' }), handle(webhookHandler)); // webhook URL 2
 
 
+// =====================================================
+// 6. MIDDLEWARE
+// =====================================================
+
+app.use(cors({ origin: [CLIENT_URL, 'http://localhost:3000'], credentials: true })); // allow the client site
+app.use(express.json()); // read JSON request bodies
+
+// Gets the token from "Authorization: Bearer <token>"
+const readToken = (req) => {
+    const header = req.headers.authorization || '';
+    return header.startsWith('Bearer ') ? header.slice(7) : null;
+};
+
+// If the token is good, sets req.user = { email }
+const verifyToken = (req, res, next) => {
+    const token = readToken(req);
+    if (!token) return res.status(401).send({ message: 'Please sign in' });
+
+    jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
+        if (err || !decoded?.email) {
+            return res.status(401).send({ message: 'Your session has expired. Please sign in again.' });
+        }
+        req.user = { email: decoded.email };
+        next();
+    });
+};
+
+// Sets the user if logged in, but lets guests continue too
+const optionalAuth = (req, res, next) => {
+    const token = readToken(req);
+    if (token) {
+        try {
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            if (decoded?.email) req.user = { email: decoded.email };
+        } catch {
+            // treat as guest
+        }
+    }
+    next();
+};
+
+// Role is always read from the database, never trusted from the token
+const verifyRole = (...allowed) =>
+    handle(async (req, res, next) => {
+        const user = await users.findOne({ email: req.user.email });
+        if (!user || !allowed.includes(roleOf(user))) {
+            return res.status(403).send({ message: 'You do not have permission to do this' });
+        }
+        req.dbUser = user; // keep the user for the next handler
+        next();
+    });
+
+
