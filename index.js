@@ -1199,3 +1199,65 @@ app.post(
 );
 
 
+// =====================================================
+// 12. ANALYTICS
+// =====================================================
+
+// Admin dashboard numbers and chart data
+app.get(
+    '/analytics/admin',
+    verifyToken,
+    verifyRole('admin'),
+    handle(async (req, res) => {
+        const active = { bookingStatus: { $ne: 'Cancelled' } }; // ignore cancelled bookings
+
+        const [totalUsers, totalEquipment, totalBookings, pendingApprovals, completedRentals] =
+            await Promise.all([
+                users.countDocuments(),
+                equipment.countDocuments(),
+                bookings.countDocuments(),
+                equipment.countDocuments({ status: 'pending' }),
+                bookings.countDocuments({ bookingStatus: 'Completed' }),
+            ]);
+
+        res.send({
+            totalUsers,
+            totalEquipment,
+            totalBookings,
+            pendingApprovals,
+            completedRentals,
+            totalRevenue: await sumAmount(active),
+            monthlyBookings: await monthlyStats(active),
+        });
+    })
+);
+
+// Owner dashboard numbers and chart data
+app.get(
+    '/analytics/owner',
+    verifyToken,
+    verifyRole('owner', 'admin'),
+    handle(async (req, res) => {
+        const mine = { ownerEmail: req.user.email, bookingStatus: { $ne: 'Cancelled' } };
+
+        const [totalEquipment, completedRentals] = await Promise.all([
+            equipment.countDocuments({ ownerEmail: req.user.email }),
+            bookings.countDocuments({ ownerEmail: req.user.email, bookingStatus: 'Completed' }),
+        ]);
+
+        const monthly = await monthlyStats(mine);
+
+        res.send({
+            totalEquipment,
+            completedRentals,
+            totalEarnings: await sumAmount(mine),
+            monthlyEarnings: monthly.map((m) => ({
+                month: m.month,
+                earnings: m.revenue,
+                bookings: m.bookings,
+            })),
+        });
+    })
+);
+
+
