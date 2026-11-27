@@ -463,3 +463,112 @@ const verifyRole = (...allowed) =>
     });
 
 
+// =====================================================
+// 7. BASIC + USERS
+// =====================================================
+
+app.get('/', (req, res) => res.send('GearLoop server is running')); // simple health check
+
+// My own profile (Navbar, dashboard guard, profile page)
+app.get(
+    '/users/me',
+    verifyToken,
+    handle(async (req, res) => {
+        const user = await users.findOne({ email: req.user.email });
+        if (!user) return res.status(404).send({ message: 'User not found' });
+        res.send(publicProfile(user));
+    })
+);
+
+// Update my own profile
+app.patch(
+    '/users/me',
+    verifyToken,
+    handle(async (req, res) => {
+        const name = str(req.body?.name);
+        if (!name) return res.status(400).send({ message: 'Name is required' });
+
+        const result = await users.updateOne(
+            { email: req.user.email },
+            {
+                $set: {
+                    name,
+                    image: str(req.body?.image),
+                    phone: str(req.body?.phone),
+                    address: str(req.body?.address),
+                    updatedAt: new Date(),
+                },
+            }
+        );
+        if (result.matchedCount === 0) return res.status(404).send({ message: 'User not found' });
+
+        const user = await users.findOne({ email: req.user.email });
+        res.send(publicProfile(user));
+    })
+);
+
+// If the user gives the right admin code at signup, the account becomes admin
+app.post(
+    '/users/claim-admin',
+    verifyToken,
+    handle(async (req, res) => {
+        const secret =
+            process.env.ADMIN_CODE ||
+            process.env.ADMIN_ACCESS_CODE ||
+            process.env.ADMIN_SECRET_CODE;
+        if (!secret) {
+            return res.status(500).send({ message: 'Admin code is not set on the server' });
+        }
+
+        const given = Buffer.from(str(req.body?.code));
+        const expected = Buffer.from(secret);
+        // timingSafeEqual stops timing attacks; lengths must match first
+        const ok = given.length === expected.length && crypto.timingSafeEqual(given, expected);
+        if (!ok) return res.status(403).send({ message: 'Invalid admin code' });
+
+        await users.updateOne({ email: req.user.email }, { $set: { role: 'admin' } });
+        res.send({ message: 'You are now an admin' });
+    })
+);
+
+// Admin: all users (search by name or email)
+app.get(
+    '/users',
+    verifyToken,
+    verifyRole('admin'),
+    handle(async (req, res) => {
+        const search = str(req.query.search);
+        const filter = {};
+        if (search) {
+            const regex = new RegExp(escapeRegex(search), 'i');
+            filter.$or = [{ name: regex }, { email: regex }];
+        }
+        const list = await users.find(filter).sort({ createdAt: -1 }).limit(200).toArray();
+        res.send(list.map(publicProfile));
+    })
+);
+
+// Admin: change a user's role
+app.patch(
+    '/users/:id/role',
+    verifyToken,
+    verifyRole('admin'),
+    handle(async (req, res) => {
+        const { role } = req.body || {};
+        if (!ROLES.includes(role)) return res.status(400).send({ message: 'Invalid role' });
+        if (!isId(req.params.id)) return res.status(400).send({ message: 'Invalid user id' });
+
+        // Better Auth id can be an ObjectId or a string, so we try both
+        const filter = { $or: [{ _id: new ObjectId(req.params.id) }, { _id: req.params.id }] };
+        const target = await users.findOne(filter);
+        if (!target) return res.status(404).send({ message: 'User not found' });
+        if (target.email === req.user.email) {
+            return res.status(400).send({ message: 'You cannot change your own role' });
+        }
+
+        await users.updateOne({ _id: target._id }, { $set: { role } });
+        res.send({ message: 'Role updated' });
+    })
+);
+
+
