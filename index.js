@@ -572,3 +572,215 @@ app.patch(
 );
 
 
+// =====================================================
+// 8. EQUIPMENT
+// (/equipment/counts, /featured, /mine must stay BEFORE /equipment/:id)
+// =====================================================
+
+// Public list: search, category, rentalType, sort, page, limit
+app.get(
+    '/equipment',
+    handle(async (req, res) => {
+        const filter = buildEquipmentFilter(req.query);
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 9)); // max 50 per page
+
+        const sorts = {
+            recent: { createdAt: -1, _id: -1 },
+            price_asc: { rentalPrice: 1, _id: 1 },
+            price_desc: { rentalPrice: -1, _id: 1 },
+        };
+        const sort = sorts[req.query.sort] || sorts.recent;
+
+        const total = await equipment.countDocuments(filter);
+        const items = await equipment
+            .find(filter)
+            .sort(sort)
+            .skip((page - 1) * limit) // skip earlier pages
+            .limit(limit)
+            .toArray();
+
+        res.send({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
+    })
+);
+
+// Numbers shown beside the filters
+app.get(
+    '/equipment/counts',
+    handle(async (req, res) => {
+        // Count items grouped by one field, ignoring that field's own filter
+        const countBy = async (field, skipKey) => {
+            const rows = await equipment
+                .aggregate([
+                    { $match: buildEquipmentFilter(req.query, [skipKey]) },
+                    { $group: { _id: `$${field}`, count: { $sum: 1 } } },
+                ])
+                .toArray();
+            return Object.fromEntries(rows.map((r) => [r._id, r.count]));
+        };
+
+        const category = await countBy('category', 'category');
+        const rentalType = await countBy('rentalType', 'rentalType');
+
+        res.send({
+            category: Object.fromEntries(CATEGORIES.map((c) => [c, category[c] || 0])), // 0 if none
+            rentalType: Object.fromEntries(RENTAL_TYPES.map((t) => [t, rentalType[t] || 0])),
+        });
+    })
+);
+
+// Home page: latest 6 approved items
+app.get(
+    '/equipment/featured',
+    handle(async (req, res) => {
+        const items = await equipment
+            .find({ status: 'approved' })
+            .sort({ createdAt: -1 })
+            .limit(6)
+            .toArray();
+        res.send(items);
+    })
+);
+
+// Owner: all of my own equipment
+app.get(
+    '/equipment/mine',
+    verifyToken,
+    verifyRole('owner', 'admin'),
+    handle(async (req, res) => {
+        const items = await equipment
+            .find({ ownerEmail: req.user.email })
+            .sort({ createdAt: -1 })
+            .toArray();
+        res.send(items);
+    })
+);
+
+// Details: everyone sees approved items; others only for the owner or admin
+app.get(
+    '/equipment/:id',
+    optionalAuth,
+    handle(async (req, res) => {
+        if (!isId(req.params.id)) return res.status(400).send({ message: 'Invalid id' });
+
+        const item = await equipment.findOne({ _id: new ObjectId(req.params.id) });
+        if (!item) return res.status(404).send({ message: 'Equipment not found' });
+
+        if (item.status !== 'approved') {
+            let allowed = false;
+            if (req.user) {
+                if (req.user.email === item.ownerEmail) {
+                    allowed = true; // owner can see own item
+                } else {
+                    const viewer = await users.findOne({ email: req.user.email });
+                    allowed = roleOf(viewer) === 'admin'; // admin can see all
+                }
+            }
+            if (!allowed) return res.status(404).send({ message: 'Equipment not found' }); // hide it
+        }
+
+        res.send(item);
+    })
+);
+
+// Add new equipment (admin items are auto-approved)
+app.post(
+    '/equipment',
+    verifyToken,
+    verifyRole('owner', 'admin'),
+    handle(async (req, res) => {
+        const { data, error } = readEquipmentBody(req.body);
+        if (error) return res.status(400).send({ message: error });
+
+        const doc = {
+            ...data,
+            status: roleOf(req.dbUser) === 'admin' ? 'approved' : 'pending',
+            ownerEmail: req.user.email,
+            ownerName: req.dbUser.name || '',
+            ownerImage: req.dbUser.image || '',
+            createdAt: new Date(),
+        };
+        const result = await equipment.insertOne(doc);
+        res.status(201).send({ message: 'Equipment added', _id: result.insertedId });
+    })
+);
+
+// Edit equipment (owner only edits own; admin edits any)
+app.patch(
+    '/equipment/:id',
+    verifyToken,
+    verifyRole('owner', 'admin'),
+    handle(async (req, res) => {
+        if (!isId(req.params.id)) return res.status(400).send({ message: 'Invalid id' });
+
+        const { data, error } = readEquipmentBody(req.body);
+        if (error) return res.status(400).send({ message: error });
+
+        const filter = { _id: new ObjectId(req.params.id) };
+        if (roleOf(req.dbUser) !== 'admin') filter.ownerEmail = req.user.email; // owner limit
+
+        const result = await equipment.updateOne(filter, { $set: { ...data, updatedAt: new Date() } });
+        if (result.matchedCount === 0) {
+            return res.status(404).send({ message: 'Equipment not found' });
+        }
+        res.send({ message: 'Equipment updated' });
+    })
+);
+
+// Delete equipment (owner only deletes own; admin deletes any)
+app.delete(
+    '/equipment/:id',
+    verifyToken,
+    verifyRole('owner', 'admin'),
+    handle(async (req, res) => {
+        if (!isId(req.params.id)) return res.status(400).send({ message: 'Invalid id' });
+
+        const filter = { _id: new ObjectId(req.params.id) };
+        if (roleOf(req.dbUser) !== 'admin') filter.ownerEmail = req.user.email; // owner limit
+
+        const result = await equipment.deleteOne(filter);
+        if (result.deletedCount === 0) {
+            return res.status(404).send({ message: 'Equipment not found' });
+        }
+        await favorites.deleteMany({ equipmentId: req.params.id }); // clean up saved favorites
+        res.send({ message: 'Equipment deleted' });
+    })
+);
+
+// Admin: approve or reject equipment
+app.patch(
+    '/equipment/:id/status',
+    verifyToken,
+    verifyRole('admin'),
+    handle(async (req, res) => {
+        const { status } = req.body || {};
+        if (!EQUIPMENT_STATUSES.includes(status)) {
+            return res.status(400).send({ message: 'Invalid status' });
+        }
+        if (!isId(req.params.id)) return res.status(400).send({ message: 'Invalid id' });
+
+        const result = await equipment.updateOne(
+            { _id: new ObjectId(req.params.id) },
+            { $set: { status } }
+        );
+        if (result.matchedCount === 0) {
+            return res.status(404).send({ message: 'Equipment not found' });
+        }
+        res.send({ message: 'Status updated' });
+    })
+);
+
+// Admin: equipment list by status
+app.get(
+    '/admin/equipment',
+    verifyToken,
+    verifyRole('admin'),
+    handle(async (req, res) => {
+        const filter = EQUIPMENT_STATUSES.includes(req.query.status)
+            ? { status: req.query.status }
+            : {}; // no status means show all
+        res.send(await equipment.find(filter).sort({ createdAt: -1 }).toArray());
+    })
+);
+
+
