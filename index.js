@@ -1261,3 +1261,24 @@ app.get(
 );
 
 
+// =====================================================
+// 13. ERRORS & START
+// =====================================================
+
+// Unknown route -> 404
+app.use((req, res) => {
+    res.status(404).send({ message: 'Route not found' });
+});
+
+// Any error from a route ends up here
+app.use((err, req, res, next) => {
+    console.error('Server error:', err); // full error shows only in the server terminal
+    res.status(err.status || 500).send({
+        message: err.status && err.status < 500 ? err.message : 'Something went wrong on the server',
+    });
+});
+
+// Start listening for requests
+app.listen(port, () => {
+    console.log(`GearLoop server running on port ${port}`);
+});
