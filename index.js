@@ -876,3 +876,272 @@ app.delete(
 );
 
 
+// =====================================================
+// 10. BOOKINGS & PAYMENTS
+// =====================================================
+
+// How many free rentals are left this month
+app.get(
+    '/payments/booking/usage',
+    verifyToken,
+    handle(async (req, res) => {
+        res.send(await getRentalUsage(req.user.email));
+    })
+);
+
+// Start a booking:
+//   free rental left -> direct Confirmed booking  -> { success, free: true }
+//   no free left     -> Stripe Checkout           -> { success, free: false, paymentUrl }
+app.post(
+    '/payments/booking/initiate',
+    verifyToken,
+    verifyRole('customer'),
+    handle(async (req, res) => {
+        const body = req.body || {};
+        const equipmentId = str(body.equipmentId);
+        const start = parseDay(body.startDate);
+        const end = parseDay(body.endDate);
+        const quantity = Number(body.quantity);
+        const phone = str(body.phone);
+        const address = str(body.address);
+        const notes = str(body.notes).slice(0, 400); // limit notes length
+
+        // Check the input first
+        if (!isId(equipmentId)) return res.status(400).send({ message: 'Invalid equipment' });
+        if (!start || !end) return res.status(400).send({ message: 'Please choose valid dates' });
+        if (end < start) return res.status(400).send({ message: 'End date must be after start date' });
+        if (start < todayUTC()) {
+            return res.status(400).send({ message: 'Start date cannot be in the past' });
+        }
+        if (!Number.isInteger(quantity) || quantity < 1) {
+            return res.status(400).send({ message: 'Quantity must be at least 1' });
+        }
+        if (!phone || !address) {
+            return res.status(400).send({ message: 'Phone and address are required' });
+        }
+
+        // Check the equipment
+        const item = await equipment.findOne({ _id: new ObjectId(equipmentId), status: 'approved' });
+        if (!item) return res.status(404).send({ message: 'Equipment not found' });
+        if (item.ownerEmail === req.user.email) {
+            return res.status(400).send({ message: 'You cannot rent your own equipment' });
+        }
+        if (quantity > item.quantity) {
+            return res.status(400).send({ message: `Only ${item.quantity} available` });
+        }
+
+        // Check that enough units are free on these dates
+        const taken = await bookedQuantity(equipmentId, start, end);
+        if (taken + quantity > item.quantity) {
+            return res
+                .status(409)
+                .send({ message: 'Not enough units available for these dates' });
+        }
+
+        const days = countDays(start, end);
+        const total = calcPrice(item, days, quantity);
+        const usage = await getRentalUsage(req.user.email);
+
+        // ---------- Free rental ----------
+        if (usage.remaining > 0) {
+            await bookings.insertOne(
+                buildBooking({
+                    item,
+                    customer: req.dbUser,
+                    start,
+                    end,
+                    quantity,
+                    phone,
+                    address,
+                    notes,
+                    totalAmount: 0, // free, so no money
+                    paymentStatus: 'FREE',
+                })
+            );
+            return res.send({ success: true, free: true, message: 'Booking confirmed' });
+        }
+
+        // ---------- Paid rental: Stripe Checkout ----------
+        if (total < 0.5) {
+            return res.status(400).send({ message: 'Minimum payment amount is $0.50' }); // Stripe minimum
+        }
+
+        const session = await stripe.checkout.sessions.create({
+            // One-time payment (not a subscription)
+            mode: 'payment',
+
+            // FIX: Stripe removed "payment_method_types", so we use the new name.
+            // This keeps only card payment on the checkout page.
+            payment_method_types: ['card'],
+
+            // Fills the email box on the Stripe page
+            customer_email: req.user.email,
+
+            // What the customer is paying for
+            line_items: [
+                {
+                    price_data: {
+                        currency: 'usd',
+                        product_data: {
+                            name: item.name, // shown on the Stripe page
+                            description: `${days} day(s) x ${quantity} unit(s)`,
+                        },
+                        unit_amount: Math.round(total * 100), // Stripe wants cents
+                    },
+                    quantity: 1,
+                },
+            ],
+
+            // Booking info saved on the session, needed to create the booking after payment
+            metadata: {
+                type: 'booking',
+                equipmentId,
+                customerEmail: req.user.email,
+                startDate: body.startDate,
+                endDate: body.endDate,
+                quantity: String(quantity), // metadata values must be strings
+                phone: phone.slice(0, 100),
+                address: address.slice(0, 400),
+                notes,
+            },
+
+            // Where Stripe sends the user after paying or cancelling
+            success_url: `${CLIENT_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}`,
+            cancel_url: `${CLIENT_URL}/equipment/${equipmentId}`,
+        });
+
+        res.send({ success: true, free: false, paymentUrl: session.url }); // client redirects to this URL
+    })
+);
+
+// The payment-success page calls this (every 2 seconds, up to 10 times).
+// If the booking is missing, we verify with Stripe and create it, so it works without webhook.
+app.get(
+    '/bookings/by-session/:sessionId',
+    verifyToken,
+    handle(async (req, res) => {
+        const { sessionId } = req.params;
+
+        let booking = await bookings.findOne({
+            stripeSessionId: sessionId,
+            customerEmail: req.user.email,
+        });
+
+        if (!booking) {
+            let session;
+            try {
+                session = await stripe.checkout.sessions.retrieve(sessionId); // ask Stripe directly
+            } catch {
+                return res.status(404).send({ message: 'Payment not found' });
+            }
+
+            // Nobody can use another person's payment
+            if (session.metadata?.customerEmail !== req.user.email) {
+                return res.status(404).send({ message: 'Payment not found' });
+            }
+            if (session.payment_status !== 'paid') {
+                return res.status(404).send({ message: 'Payment not completed yet' });
+            }
+
+            try {
+                booking = await createBookingFromSession(session);
+            } catch (err) {
+                if (err.code === 'NO_METADATA') {
+                    return res.status(422).send({ message: err.message });
+                }
+                throw err;
+            }
+        }
+
+        if (!booking) return res.status(404).send({ message: 'Booking not ready yet' });
+
+        // Send only what the success page needs
+        res.send({
+            _id: booking._id,
+            equipmentName: booking.equipmentName,
+            startDate: booking.startDate,
+            endDate: booking.endDate,
+            days: booking.days,
+            quantity: booking.quantity,
+            totalAmount: booking.totalAmount,
+            bookingStatus: booking.bookingStatus,
+        });
+    })
+);
+
+// My Rentals (customer)
+app.get(
+    '/bookings/mine',
+    verifyToken,
+    handle(async (req, res) => {
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+        const filter = { customerEmail: req.user.email };
+
+        const total = await bookings.countDocuments(filter);
+        const items = await bookings
+            .find(filter)
+            .sort({ createdAt: -1 })
+            .skip((page - 1) * limit)
+            .limit(limit)
+            .toArray();
+
+        res.send({ total, page, limit, items });
+    })
+);
+
+// Owner: all bookings of my equipment
+app.get(
+    '/bookings/owner',
+    verifyToken,
+    verifyRole('owner', 'admin'),
+    handle(async (req, res) => {
+        res.send(
+            await bookings.find({ ownerEmail: req.user.email }).sort({ createdAt: -1 }).toArray()
+        );
+    })
+);
+
+// Admin: all bookings
+app.get(
+    '/admin/bookings',
+    verifyToken,
+    verifyRole('admin'),
+    handle(async (req, res) => {
+        res.send(await bookings.find().sort({ createdAt: -1 }).toArray());
+    })
+);
+
+// Mark a booking Completed or Cancelled (admin: any, owner: only own)
+app.patch(
+    '/bookings/:id/status',
+    verifyToken,
+    verifyRole('owner', 'admin'),
+    handle(async (req, res) => {
+        const { status } = req.body || {};
+        if (!['Completed', 'Cancelled'].includes(status)) {
+            return res.status(400).send({ message: 'Invalid status' });
+        }
+        if (!isId(req.params.id)) return res.status(400).send({ message: 'Invalid booking id' });
+
+        const booking = await bookings.findOne({ _id: new ObjectId(req.params.id) });
+        if (!booking) return res.status(404).send({ message: 'Booking not found' });
+
+        if (roleOf(req.dbUser) !== 'admin' && booking.ownerEmail !== req.user.email) {
+            return res.status(403).send({ message: 'This is not your booking' });
+        }
+        if (booking.bookingStatus !== 'Confirmed') {
+            return res
+                .status(400)
+                .send({ message: `Booking is already ${booking.bookingStatus}` }); // can change only once
+        }
+
+        await bookings.updateOne(
+            { _id: booking._id },
+            { $set: { bookingStatus: status, updatedAt: new Date() } }
+        );
+        res.send({ message: `Booking marked as ${status}` });
+    })
+);
+
+
