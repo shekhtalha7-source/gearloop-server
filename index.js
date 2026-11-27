@@ -368,3 +368,45 @@ const sumAmount = async (match) => {
 };
 
 
+// =====================================================
+// 5. STRIPE WEBHOOK
+// Important: this must come BEFORE express.json() (it needs the raw body)
+// On localhost run: stripe listen --forward-to localhost:5000/webhook
+// Even without webhook, the payment-success page verifies with Stripe and makes the booking
+// =====================================================
+
+const webhookHandler = async (req, res) => {
+    let event;
+    try {
+        // Check the request really came from Stripe
+        event = stripe.webhooks.constructEvent(
+            req.body,
+            req.headers['stripe-signature'],
+            process.env.STRIPE_WEBHOOK_SECRET
+        );
+    } catch (err) {
+        console.error('Webhook signature error:', err.message);
+        return res.status(400).send(`Webhook Error: ${err.message}`);
+    }
+
+    // Payment finished: create the booking
+    if (
+        event.type === 'checkout.session.completed' ||
+        event.type === 'checkout.session.async_payment_succeeded'
+    ) {
+        try {
+            await createBookingFromSession(event.data.object);
+        } catch (err) {
+            console.error('Webhook booking error:', err.message);
+            // If booking info is missing, retrying is useless
+            if (err.code !== 'NO_METADATA') return res.status(500).send('Failed');
+        }
+    }
+
+    res.send({ received: true }); // tell Stripe we got it
+};
+
+app.post('/webhook', express.raw({ type: 'application/json' }), handle(webhookHandler)); // webhook URL 1
+app.post('/payments/webhook', express.raw({ type: 'application/json' }), handle(webhookHandler)); // webhook URL 2
+
+
