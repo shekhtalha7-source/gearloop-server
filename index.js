@@ -84,3 +84,287 @@ await payments.createIndex(
 );
 
 
+// =====================================================
+// 4. HELPERS
+// =====================================================
+
+// Catches errors in async routes so the server does not crash
+const handle = (fn) => (req, res, next) =>
+    Promise.resolve(fn(req, res, next)).catch(next);
+
+const isId = (value) => typeof value === 'string' && /^[0-9a-fA-F]{24}$/.test(value); // is it a valid Mongo id?
+const str = (value) => (typeof value === 'string' ? value.trim() : ''); // safe trimmed string
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // makes user text safe for regex search
+const roleOf = (user) => user?.role || 'customer'; // default role is customer
+
+// "YYYY-MM-DD" -> Date (UTC midnight). Returns null if the date is wrong
+const parseDay = (value) => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null; // wrong format
+    const date = new Date(`${value}T00:00:00.000Z`);
+    if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) return null; // fake date like 2026-02-31
+    return date;
+};
+
+const todayUTC = () => parseDay(new Date().toISOString().slice(0, 10)); // today at UTC midnight
+
+const countDays = (start, end) => Math.round((end - start) / DAY_MS) + 1; // days including the last day
+
+// Total price = units x price x quantity
+const calcPrice = (item, days, quantity) => {
+    const units = Math.ceil(days / (DAYS_PER_UNIT[item.rentalType] || 1)); // round up to full units
+    return Math.round(units * Number(item.rentalPrice) * quantity * 100) / 100; // keep 2 decimals
+};
+
+const monthKey = (date) => date.toISOString().slice(0, 7); // "2026-11"
+
+// "2026-11" -> "Nov 2026" (for charts)
+const monthLabel = (ym) => {
+    const [year, month] = ym.split('-').map(Number);
+    return new Date(Date.UTC(year, month - 1, 1)).toLocaleDateString('en-US', {
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+    });
+};
+
+// Only safe user fields are sent to the client
+const publicProfile = (user) => ({
+    _id: user._id,
+    name: user.name,
+    email: user.email,
+    image: user.image || '',
+    role: roleOf(user),
+    phone: user.phone || '',
+    address: user.address || '',
+    createdAt: user.createdAt,
+});
+
+// How many units are already booked in this date range (last day included)
+const bookedQuantity = async (equipmentId, start, end) => {
+    const rows = await bookings
+        .aggregate([
+            {
+                $match: {
+                    equipmentId,
+                    bookingStatus: 'Confirmed',
+                    startDate: { $lte: end }, // starts before our end
+                    endDate: { $gte: start }, // ends after our start (means dates overlap)
+                },
+            },
+            { $group: { _id: null, quantity: { $sum: '$quantity' } } }, // add up quantities
+        ])
+        .toArray();
+    return rows[0]?.quantity || 0;
+};
+
+// How many free rentals this customer already used this month
+const getRentalUsage = async (email) => {
+    const now = new Date();
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)); // first day of this month
+    const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)); // first day of next month
+
+    const used = await bookings.countDocuments({
+        customerEmail: email,
+        paymentStatus: 'FREE',
+        bookingStatus: { $ne: 'Cancelled' }, // cancelled ones do not count
+        createdAt: { $gte: from, $lt: to },
+    });
+
+    const remaining = Math.max(0, FREE_RENTALS_PER_MONTH - used);
+    return {
+        success: true,
+        month: monthKey(now),
+        used,
+        remaining,
+        paymentRequired: remaining === 0, // no free rental left, so pay
+    };
+};
+
+// Builds one booking document (used for both free and paid bookings)
+const buildBooking = ({
+    item,
+    customer,
+    start,
+    end,
+    quantity,
+    phone,
+    address,
+    notes,
+    totalAmount,
+    paymentStatus,
+    stripeSessionId,
+}) => {
+    const doc = {
+        equipmentId: String(item._id),
+        equipmentName: item.name,
+        equipmentImage: item.image || '',
+        customerEmail: customer.email,
+        customerName: customer.name || '',
+        customerPhone: phone,
+        ownerEmail: item.ownerEmail,
+        ownerName: item.ownerName || '',
+        startDate: start,
+        endDate: end,
+        days: countDays(start, end),
+        quantity,
+        totalAmount,
+        address,
+        notes,
+        paymentStatus,
+        bookingStatus: 'Confirmed',
+        createdAt: new Date(),
+    };
+    if (stripeSessionId) doc.stripeSessionId = stripeSessionId; // only paid bookings have this
+    return doc;
+};
+
+// The ONLY place that creates a booking after a successful Stripe payment.
+// Both the webhook and the by-session route call it, so calling twice still makes one booking.
+const createBookingFromSession = async (session) => {
+    if (session.payment_status !== 'paid') return null; // not paid yet
+
+    const existing = await bookings.findOne({ stripeSessionId: session.id });
+    if (existing) return existing; // booking already made
+
+    const m = session.metadata || {}; // booking info we saved when creating the session
+    if (m.type !== 'booking' || !isId(m.equipmentId)) {
+        const err = new Error('This payment has no booking details');
+        err.code = 'NO_METADATA';
+        throw err;
+    }
+
+    const item = await equipment.findOne({ _id: new ObjectId(m.equipmentId) });
+    const customer = await users.findOne({ email: m.customerEmail });
+    const start = parseDay(m.startDate);
+    const end = parseDay(m.endDate);
+    if (!item || !customer || !start || !end) {
+        const err = new Error('Booking details are incomplete');
+        err.code = 'NO_METADATA';
+        throw err;
+    }
+
+    const doc = buildBooking({
+        item,
+        customer,
+        start,
+        end,
+        quantity: Number(m.quantity) || 1,
+        phone: m.phone || '',
+        address: m.address || '',
+        notes: m.notes || '',
+        totalAmount: (session.amount_total || 0) / 100, // Stripe amount is in cents
+        paymentStatus: 'PAID',
+        stripeSessionId: session.id,
+    });
+
+    try {
+        const result = await bookings.insertOne(doc);
+        doc._id = result.insertedId;
+    } catch (e) {
+        if (e.code === 11000) return bookings.findOne({ stripeSessionId: session.id }); // duplicate: use the old one
+        throw e;
+    }
+
+    // Save a payment record (upsert avoids duplicates)
+    await payments.updateOne(
+        { sessionId: session.id },
+        {
+            $setOnInsert: {
+                sessionId: session.id,
+                paymentIntent: session.payment_intent || null,
+                customerEmail: m.customerEmail,
+                bookingId: String(doc._id),
+                amount: (session.amount_total || 0) / 100,
+                currency: session.currency,
+                status: 'PAID',
+                createdAt: new Date(),
+            },
+        },
+        { upsert: true }
+    );
+
+    return doc;
+};
+
+// Filter for the public equipment list (only approved items)
+const buildEquipmentFilter = (q, skip = []) => {
+    const filter = { status: 'approved' };
+    const search = str(q.search);
+
+    if (search) {
+        const regex = new RegExp(escapeRegex(search), 'i'); // case-insensitive search
+        filter.$or = [{ name: regex }, { location: regex }, { category: regex }];
+    }
+    if (!skip.includes('category') && CATEGORIES.includes(q.category)) {
+        filter.category = q.category;
+    }
+    if (!skip.includes('rentalType') && RENTAL_TYPES.includes(q.rentalType)) {
+        filter.rentalType = q.rentalType;
+    }
+    return filter;
+};
+
+// Checks the data from the owner's equipment form
+const readEquipmentBody = (body = {}) => {
+    const data = {
+        name: str(body.name),
+        description: str(body.description),
+        category: str(body.category),
+        location: str(body.location),
+        rentalPrice: Number(body.rentalPrice),
+        rentalType: str(body.rentalType),
+        quantity: Number(body.quantity),
+        condition: str(body.condition),
+        brand: str(body.brand),
+        model: str(body.model),
+        image: str(body.image),
+        terms: str(body.terms),
+    };
+
+    if (!data.name || !data.description || !data.location || !data.image) {
+        return { error: 'Please fill in all required fields' };
+    }
+    if (!CATEGORIES.includes(data.category)) return { error: 'Invalid category' };
+    if (!RENTAL_TYPES.includes(data.rentalType)) return { error: 'Invalid rental type' };
+    if (!(data.rentalPrice > 0)) return { error: 'Price must be greater than 0' };
+    if (!Number.isInteger(data.quantity) || data.quantity < 1) {
+        return { error: 'Quantity must be at least 1' };
+    }
+    return { data };
+};
+
+// Bookings and money per month (last 6 months), used for charts
+const monthlyStats = async (match) => {
+    const rows = await bookings
+        .aggregate([
+            { $match: { ...match, createdAt: { $exists: true, $ne: null } } },
+            {
+                $group: {
+                    _id: { $dateToString: { format: '%Y-%m', date: { $toDate: '$createdAt' } } }, // group by month
+                    bookings: { $sum: 1 },
+                    revenue: { $sum: '$totalAmount' },
+                },
+            },
+            { $sort: { _id: 1 } }, // oldest month first
+        ])
+        .toArray();
+
+    return rows
+        .filter((r) => r._id)
+        .slice(-6) // keep only the last 6 months
+        .map((r) => ({
+            month: monthLabel(r._id),
+            bookings: r.bookings,
+            revenue: Math.round(r.revenue * 100) / 100,
+        }));
+};
+
+// Adds up totalAmount for matching bookings
+const sumAmount = async (match) => {
+    const rows = await bookings
+        .aggregate([{ $match: match }, { $group: { _id: null, total: { $sum: '$totalAmount' } } }])
+        .toArray();
+    return Math.round((rows[0]?.total || 0) * 100) / 100;
+};
+
+
