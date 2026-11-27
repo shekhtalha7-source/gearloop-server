@@ -784,3 +784,95 @@ app.get(
 );
 
 
+// =====================================================
+// 9. FAVORITES
+// =====================================================
+
+// My favorites, with equipment details added
+app.get(
+    '/favorites',
+    verifyToken,
+    handle(async (req, res) => {
+        const favs = await favorites
+            .find({ userEmail: req.user.email })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        const ids = favs.filter((f) => isId(f.equipmentId)).map((f) => new ObjectId(f.equipmentId));
+        const items = await equipment.find({ _id: { $in: ids } }).toArray(); // load all items at once
+        const byId = new Map(items.map((i) => [String(i._id), i])); // quick lookup by id
+
+        res.send(
+            favs
+                .filter((f) => byId.has(f.equipmentId)) // skip deleted equipment
+                .map((f) => {
+                    const e = byId.get(f.equipmentId);
+                    return {
+                        _id: f._id,
+                        equipmentId: f.equipmentId,
+                        equipment: {
+                            _id: e._id,
+                            name: e.name,
+                            category: e.category,
+                            image: e.image,
+                            location: e.location,
+                            rentalPrice: e.rentalPrice,
+                            rentalType: e.rentalType,
+                        },
+                    };
+                })
+        );
+    })
+);
+
+// Is this equipment already in my favorites?
+app.get(
+    '/favorites/check',
+    verifyToken,
+    handle(async (req, res) => {
+        const found = await favorites.findOne({
+            userEmail: req.user.email,
+            equipmentId: str(req.query.equipmentId),
+        });
+        res.send({ favorite: Boolean(found) });
+    })
+);
+
+// Add to favorites
+app.post(
+    '/favorites',
+    verifyToken,
+    handle(async (req, res) => {
+        const equipmentId = str(req.body?.equipmentId);
+        if (!isId(equipmentId)) return res.status(400).send({ message: 'Invalid equipment id' });
+
+        const item = await equipment.findOne({ _id: new ObjectId(equipmentId) });
+        if (!item) return res.status(404).send({ message: 'Equipment not found' });
+
+        try {
+            await favorites.insertOne({
+                userEmail: req.user.email,
+                equipmentId,
+                createdAt: new Date(),
+            });
+        } catch (e) {
+            if (e.code !== 11000) throw e; // already a favorite is fine
+        }
+        res.send({ message: 'Added to favorites' });
+    })
+);
+
+// Remove from favorites
+app.delete(
+    '/favorites/:equipmentId',
+    verifyToken,
+    handle(async (req, res) => {
+        await favorites.deleteOne({
+            userEmail: req.user.email,
+            equipmentId: req.params.equipmentId,
+        });
+        res.send({ message: 'Removed from favorites' });
+    })
+);
+
+
