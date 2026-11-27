@@ -17,3 +17,30 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY); // Stripe client with 
 const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:3000').replace(/\/$/, ''); // client address, no trailing slash
 
 
+// =====================================================
+// 2. CONSTANTS
+// =====================================================
+
+// Allowed equipment categories
+const CATEGORIES = [
+    'Construction Equipment',
+    'Photography Equipment',
+    'Vehicles & Transportation',
+    'Agriculture Equipment',
+    'Electronics',
+    'Event Equipment',
+];
+
+const RENTAL_TYPES = ['Daily', 'Weekly', 'Monthly']; // allowed rental types
+const ROLES = ['customer', 'owner', 'admin']; // allowed user roles
+const EQUIPMENT_STATUSES = ['pending', 'approved', 'rejected']; // equipment approval states
+
+// How many days make one "unit" for each rental type (used for price)
+const DAYS_PER_UNIT = { Daily: 1, Weekly: 7, Monthly: 30 };
+
+// Each customer gets 3 free rentals every month
+const FREE_RENTALS_PER_MONTH = 3;
+
+const DAY_MS = 24 * 60 * 60 * 1000; // milliseconds in one day
+
+
