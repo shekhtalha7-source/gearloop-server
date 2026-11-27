@@ -1145,3 +1145,57 @@ app.patch(
 );
 
 
+// =====================================================
+// 11. REVIEWS
+// =====================================================
+
+// Reviews for the home page (public)
+app.get(
+    '/reviews',
+    handle(async (req, res) => {
+        const list = await reviews.find().sort({ createdAt: -1 }).limit(20).toArray();
+        res.send(
+            list.map((r) => ({
+                _id: r._id,
+                name: r.name,
+                image: r.image || '',
+                rating: r.rating,
+                comment: r.comment,
+            }))
+        );
+    })
+);
+
+// Add a review (customer only)
+app.post(
+    '/reviews',
+    verifyToken,
+    verifyRole('customer'),
+    handle(async (req, res) => {
+        const rating = Number(req.body?.rating);
+        const comment = str(req.body?.comment);
+
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+            return res.status(400).send({ message: 'Rating must be 1 to 5' });
+        }
+        if (comment.length < 5) {
+            return res.status(400).send({ message: 'Comment must be at least 5 characters' });
+        }
+
+        const result = await reviews.insertOne({
+            userEmail: req.user.email,
+            name: req.dbUser.name || 'Customer',
+            image: req.dbUser.image || '',
+            rating,
+            comment: comment.slice(0, 1000), // limit comment length
+            createdAt: new Date(),
+        });
+
+        res.status(201).send({
+            message: 'Review added',
+            review: { _id: result.insertedId, rating, comment },
+        });
+    })
+);
+
+
