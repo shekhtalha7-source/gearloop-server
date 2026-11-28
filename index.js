@@ -44,6 +44,19 @@ const FREE_RENTALS_PER_MONTH = 3;
 const DAY_MS = 24 * 60 * 60 * 1000; // milliseconds in one day
 
 
+
+// middleware
+app.use(express.json());
+app.use(cors({
+  origin: [
+    "https://gearloop-client-liart.vercel.app",
+    /^https:\/\/gearloop-client-.*\.vercel\.app$/,
+    "http://localhost:3000",
+  ],
+  credentials: true,
+}));
+
+
 // =====================================================
 // 3. MONGODB CONNECTION
 // What it does: connects to Atlas, makes collections and indexes
@@ -972,7 +985,7 @@ app.post(
 
             // FIX: Stripe removed "payment_method_types", so we use the new name.
             // This keeps only card payment on the checkout page.
-            payment_method_types: ['card'],
+            
 
             // Fills the email box on the Stripe page
             customer_email: req.user.email,
