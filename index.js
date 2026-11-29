@@ -544,17 +544,26 @@ app.post(
     })
 );
 
-app.post("/users/set-role", verifyToken, async (req, res) => {
-  const { role } = req.body;
-  if (role !== "owner") {
-    return res.status(400).json({ message: "Invalid role" });
-  }
-  await usersCollection.updateOne(
-    { email: req.user.email, role: "customer" },
-    { $set: { role: "owner" } }
-  );
-  res.json({ success: true });
-});
+// New Google user picks Owner: change customer -> owner (never touches admin)
+app.post(
+    '/users/set-role',
+    verifyToken,
+    handle(async (req, res) => {
+        // only "owner" is allowed here, admin has its own code route
+        if (req.body?.role !== 'owner') {
+            return res.status(400).send({ message: 'Invalid role' });
+        }
+
+        // "users" is the correct collection name; only customers can become owner
+        const result = await users.updateOne(
+            { email: req.user.email, role: { $in: ['customer', null] } },
+            { $set: { role: 'owner' } }
+        );
+
+        // matched 0 means: user not found, or already owner/admin (not an error)
+        res.send({ success: true, changed: result.modifiedCount === 1 });
+    })
+);
 
 // Admin: all users (search by name or email)
 app.get(
