@@ -545,22 +545,24 @@ app.post(
 );
 
 // New Google user picks Owner: change customer -> owner (never touches admin)
+// Google signup card: switch between customer and owner (admin is never changed here)
 app.post(
     '/users/set-role',
     verifyToken,
     handle(async (req, res) => {
-        // only "owner" is allowed here, admin has its own code route
-        if (req.body?.role !== 'owner') {
+        const role = req.body?.role;
+
+        // only these two roles can be chosen from the card
+        if (!['customer', 'owner'].includes(role)) {
             return res.status(400).send({ message: 'Invalid role' });
         }
 
-        // "users" is the correct collection name; only customers can become owner
+        // role: { $ne: 'admin' } protects admin accounts from being downgraded
         const result = await users.updateOne(
-            { email: req.user.email, role: { $in: ['customer', null] } },
-            { $set: { role: 'owner' } }
+            { email: req.user.email, role: { $ne: 'admin' } },
+            { $set: { role } }
         );
 
-        // matched 0 means: user not found, or already owner/admin (not an error)
         res.send({ success: true, changed: result.modifiedCount === 1 });
     })
 );
