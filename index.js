@@ -544,6 +544,18 @@ app.post(
     })
 );
 
+app.post("/users/set-role", verifyToken, async (req, res) => {
+  const { role } = req.body;
+  if (role !== "owner") {
+    return res.status(400).json({ message: "Invalid role" });
+  }
+  await usersCollection.updateOne(
+    { email: req.user.email, role: "customer" },
+    { $set: { role: "owner" } }
+  );
+  res.json({ success: true });
+});
+
 // Admin: all users (search by name or email)
 app.get(
     '/users',
